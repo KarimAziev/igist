@@ -107,7 +107,7 @@
   (should-not (igist--provider-capable-p 'unknown 'github)))
 
 (ert-deftest igist-test-provider-gitlab-descriptor ()
-  "Test the initial read-only GitLab provider descriptor."
+  "Test the GitLab provider's operations and capabilities."
   (let ((igist-gitlab-host "gitlab.example/api/v4"))
     (should (equal (igist--provider-get :label 'gitlab) "GitLab"))
     (should (equal (igist--provider-host 'gitlab)
@@ -291,7 +291,8 @@
                      'test files "Example" t nil #'ignore)
                     'created))
         (should (equal arguments
-                       (list files "Example" t nil #'ignore))))
+                       (list files "Example" t nil #'ignore
+                             '(:forge test :host "forge.example/api")))))
       (should-error
        (igist--provider-create-item 'test nil "Empty" nil)
        :type 'user-error))))
@@ -347,7 +348,7 @@
          (one\.el
           (filename . "renamed.el")
           (content . "updated"))))))
-    (should (equal (igist-alist-get-symb 'visibility update) "internal"))
+    (should-not (assq 'visibility update))
     (should
      (equal
       (aref (igist-alist-get-symb 'files update) 0)
@@ -431,7 +432,8 @@
             (setq-local igist-current-public nil))
           (cl-letf
               (((symbol-function 'igist--provider-create-item)
-                (lambda (forge files description public request-buffer callback)
+                (lambda (forge files description public request-buffer callback
+                               &optional _context)
                   (setq create-arguments
                         (list forge files description public request-buffer))
                   (funcall
@@ -447,7 +449,7 @@
                        (filename . "one.el")
                        (raw_url . "https://gitlab.example/raw")))))))
                ((symbol-function 'igist--load-provider-user-items)
-                (lambda (forge) (setq loaded-forge forge))))
+                (lambda (forge &optional _context) (setq loaded-forge forge))))
             (igist-save-new-gist
              buffer (lambda () (setq callback-called t))))
           (should (eq (car create-arguments) 'gitlab))
@@ -515,7 +517,7 @@
                        (filename . "renamed.el")
                        (raw_url . "https://gitlab.example/raw")))))))
                ((symbol-function 'igist--provider-user-buffer)
-                (lambda (&optional _forge) nil)))
+                (lambda (&optional _forge _context) nil)))
             (igist-save-existing-gist
              buffer (lambda () (setq callback-called t))))
           (should (eq (nth 0 update-arguments) 'gitlab))
@@ -595,7 +597,7 @@
            snippet "gitlab.example/api/v4")))
     (should (equal (igist-alist-get-symb 'id converted) "42"))
     (should (equal (igist-alist-get-symb 'description converted)
-                   "Example"))
+                   ""))
     (should (igist-alist-get-symb 'public converted))
     (should (equal (igist-alist-get-symb 'visibility converted)
                    "public"))
@@ -663,7 +665,7 @@
    (equal
     (igist--gitlab-content-resource
      '((id . "42") (filename . "example.el")))
-    "/snippets/42/files/main/example.el/raw"))
+    "/snippets/42/files/HEAD/example.el/raw"))
   (should-error (igist--gitlab-content-resource '((id . "42")))
                 :type 'user-error))
 
@@ -725,6 +727,302 @@
                    "octocat")))
   (let ((igist-current-user-name ""))
     (should-not (igist--provider-user-name 'github))))
+
+(defun igist-test--gitlab-snippet (&optional visibility description)
+  "Return GitLab API data with VISIBILITY and DESCRIPTION."
+  (copy-tree
+   `((id . 42)
+     (title . "Example title")
+     (description . ,description)
+     (visibility . ,(or visibility "public"))
+     (created_at . "2026-01-01T00:00:00Z")
+     (updated_at . "2026-01-02T00:00:00Z")
+     (author (username . "igist-test-user"))
+     (web_url . "https://gitlab.example/-/snippets/42")
+     (files ((path . "one.txt")
+             (raw_url . "https://gitlab.example/-/snippets/42/raw/master/one.txt"))))))
+
+(defmacro igist-test--with-requests (&rest body)
+  "Run BODY with captured Ghub calls in `requests' and isolated buffers."
+  (declare (indent 0) (debug t))
+  `(let ((requests nil)
+         (initial-buffers (buffer-list))
+         (igist-forge 'gitlab)
+         (igist-gitlab-host "other.example/api/v4")
+         (igist-gitlab-current-user-name "igist-test-user")
+         (igist-current-user-name "igist-github-test-user")
+         (igist-gitlab-auth-marker "test-token")
+         (igist-auth-marker "test-token")
+         (igist-enable-copy-gist-url-p nil)
+         (igist-message-function nil))
+     (unwind-protect
+         (cl-letf (((symbol-function 'ghub-request)
+                    (lambda (&rest args) (push args requests) 'requested))
+                   ((symbol-function 'ghub-continue) #'ignore)
+                   ((symbol-function 'igist-sync-gists-lists) #'ignore)
+                   ((symbol-function 'igist-ensure-buffer-visible) #'ignore)
+                   ((symbol-function 'igist-transient-setup-current-command)
+                    #'ignore))
+           ,@body)
+       (dolist (buffer (seq-difference (buffer-list) initial-buffers))
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (set-buffer-modified-p nil))
+           (kill-buffer buffer))))))
+
+(defun igist-test--respond (request value)
+  "Invoke REQUEST's callback with the API response VALUE."
+  (with-temp-buffer
+    (funcall (plist-get (nthcdr 3 request) :callback)
+             value nil nil (ghub--make-req))))
+
+(ert-deftest igist-test-sync-isolates-hosts-and-forges ()
+  "Refresh only the edit buffer belonging to the response's host and forge."
+  (igist-test--with-requests
+    (let* ((host-a "gitlab.example/api/v4")
+           (host-b "other.example/api/v4")
+           (raw (igist-test--gitlab-snippet "public" "Original"))
+           (contexts (list (igist--make-context 'gitlab host-a)
+                           (igist--make-context 'gitlab host-b)
+                           (igist--make-context 'github)))
+           (buffers
+            (mapcar
+             (lambda (context)
+               (let ((buffer (generate-new-buffer " *igist-sync-test*")))
+                 (with-current-buffer buffer
+                   (igist--set-buffer-context context)
+                   (setq-local igist-current-gist
+                               (cdar (igist-normalize-gist
+                                      (if (eq (plist-get context :forge) 'gitlab)
+                                          (igist--gitlab-convert-snippet
+                                           raw (plist-get context :host))
+                                        '((id . "42")
+                                          (created_at . "2026-01-01T00:00:00Z")
+                                          (description . "Original")
+                                          (files (one.txt (filename . "one.txt"))))))))
+                   (insert "unsaved text"))
+                 buffer))
+             contexts)))
+      (igist--sync-gists-edit-buffers
+       (list (igist--gitlab-convert-snippet
+              (igist-test--gitlab-snippet "public" "Updated") host-b)))
+      (cl-mapc
+       (lambda (buffer context)
+         (should (equal (buffer-local-value 'igist--context buffer) context))
+         (with-current-buffer buffer
+           (should (equal (buffer-string) "unsaved text"))
+           (should (buffer-modified-p))
+           (should (equal (igist-alist-get-symb 'description igist-current-gist)
+                          (if (equal (plist-get context :host) host-b)
+                              "Updated"
+                            "Original")))))
+       buffers contexts))))
+
+(ert-deftest igist-test-create-and-callback-preserve-host ()
+  "Creating a draft and its completion refresh use the draft's host."
+  (igist-test--with-requests
+    (with-temp-buffer
+      (setq-local igist--context
+                  '(:forge gitlab :host "gitlab.example/api/v4"))
+      (setq-local igist-current-filename "one.txt")
+      (setq-local igist-current-description "Description")
+      (insert "draft content")
+      (igist-save-new-gist (current-buffer))
+      (let ((request (car requests)))
+        (should (equal (car request) "POST"))
+        (should (equal (plist-get (nthcdr 3 request) :host)
+                       "gitlab.example/api/v4"))
+        (igist-test--respond request (igist-test--gitlab-snippet)))
+      (should (equal igist--context
+                     '(:forge gitlab :host "gitlab.example/api/v4")))
+      (should (equal (caar requests) "GET"))
+      (should (equal (plist-get (nthcdr 3 (car requests)) :host)
+                     "gitlab.example/api/v4")))))
+
+(ert-deftest igist-test-refresh-preserves-host-and-empty-list-scope ()
+  "An empty list refresh uses its originating host, user and scope."
+  (igist-test--with-requests
+    (let* ((context '(:forge gitlab :host "gitlab.example/api/v4"))
+           (buffer (igist--list-items 'user "igist-test-user"
+                                      t nil nil 'gitlab context)))
+      (igist-test--respond (car requests) nil)
+      (with-current-buffer buffer
+        (igist-list-refresh))
+      (should (= (length requests) 2))
+      (should (equal (cadar requests) "/snippets"))
+      (should (equal (plist-get (nthcdr 3 (car requests)) :host)
+                     "gitlab.example/api/v4"))
+      (should (equal (buffer-local-value 'igist--context buffer) context)))))
+
+(ert-deftest igist-test-gitlab-read-uses-raw-url-ref ()
+  "Read the correct file ref through the authenticated GitLab transport."
+  (igist-test--with-requests
+    (dolist (case '(("master" "one.txt")
+                    ("feature/ref" "lib/example file.el")
+                    ("main" "café.txt")))
+      (pcase-let* ((`(,ref ,filename) case)
+                   (snippet (igist-test--gitlab-snippet))
+                   (url (concat "https://gitlab.example/raw/-/snippets/42/raw/"
+                                (url-hexify-string ref) "/"
+                                (url-hexify-string filename) "?inline=false")))
+        (setf (alist-get 'files snippet)
+              (list `((path . ,filename) (raw_url . ,url))))
+        (let ((file (cdar (igist-normalize-gist
+                          (igist--gitlab-convert-snippet
+                           snippet "gitlab.example/api/v4")))))
+          (igist--provider-read-content file #'ignore)
+          (should (equal (cadar requests)
+                         (format "/snippets/42/files/%s/%s/raw"
+                                 (url-hexify-string ref)
+                                 (url-hexify-string filename))))
+          (should (equal (plist-get (nthcdr 3 (car requests)) :host)
+                         "gitlab.example/api/v4"))
+          (should (equal (plist-get (nthcdr 3 (car requests)) :auth)
+                         "test-token")))))))
+
+(ert-deftest igist-test-add-file-preserves-snippet-metadata ()
+  "Adding a file from a table or editor preserves visibility and description."
+  (igist-test--with-requests
+    (dolist (visibility '("public" "internal" "private"))
+      (dolist (from-list '(nil t))
+        (let* ((raw (igist--gitlab-convert-snippet
+                     (igist-test--gitlab-snippet visibility "Description")
+                     "gitlab.example/api/v4"))
+               (file (cdar (igist-normalize-gist raw)))
+               new-buffer)
+          (with-temp-buffer
+            (setq-local igist--context (igist--current-context file))
+            (if from-list
+                (igist-list-mode)
+              (igist-edit-mode 1)
+              (setq-local igist-current-gist file
+                          igist-current-filename "one.txt"))
+            (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "two.txt"))
+                      ((symbol-function 'igist-tabulated-gist-at-point)
+                       (lambda () (and from-list raw)))
+                      ((symbol-function 'pop-to-buffer)
+                       (lambda (buffer &rest _) (setq new-buffer buffer)))
+                      ((symbol-function 'switch-to-buffer-other-window)
+                       (lambda (buffer &rest _) (setq new-buffer buffer))))
+              (igist-add-file-to-gist)))
+          (with-current-buffer new-buffer
+            (should (equal (igist-alist-get-symb 'visibility igist-current-gist)
+                           visibility))
+            (insert "second file")
+            (igist-save-existing-gist new-buffer))
+          (let ((payload (plist-get (nthcdr 3 (car requests)) :payload)))
+            (should-not (assq 'visibility payload))
+            (should-not (assq 'description payload))
+            (should (equal (alist-get 'action (aref (alist-get 'files payload) 0))
+                           "create")))
+          (with-current-buffer new-buffer (set-buffer-modified-p nil))
+          (kill-buffer new-buffer))))))
+
+(ert-deftest igist-test-github-custom-column-compatibility ()
+  "Keep supported GitHub fields in user-defined table formats."
+  (let ((format '((id "ID" 9 nil "%s")
+                  (url "API URL" 30 nil igist-render-api-url)
+                  (commits_url "Commits" 30 nil igist-render-api-url)
+                  (node_id "Node" 10 nil "%s"))))
+    (should (equal (igist--provider-table-format :list 'github format) format))))
+
+(ert-deftest igist-test-content-save-preserves-empty-description ()
+  "Use a title for display without writing it into the description."
+  (igist-test--with-requests
+    (with-temp-buffer
+      (let ((file (cdar (igist-normalize-gist
+                        (igist--gitlab-convert-snippet
+                         (igist-test--gitlab-snippet)
+                         "gitlab.example/api/v4")))))
+        (should (equal (igist--display-description file) "Example title"))
+        (should (equal (igist-alist-get-symb 'description file) ""))
+        (let ((igist-description-filter "Example title"))
+          (should (igist--description-match-p-pred file)))
+        (igist-setup-local-vars file "one.txt")
+        (insert "edited")
+        (igist-save-existing-gist (current-buffer))
+        (let ((payload (plist-get (nthcdr 3 (car requests)) :payload)))
+          (should-not (assq 'description payload))
+          (should-not (assq 'title payload))
+          (should-not (assq 'visibility payload)))
+        (setq igist-current-description "Explicit description")
+        (igist-save-existing-gist (current-buffer))
+        (should (equal (alist-get 'description
+                                 (plist-get (nthcdr 3 (car requests)) :payload))
+                       "Explicit description"))))))
+
+(ert-deftest igist-test-edit-list-provider-and-completion ()
+  "Select GitLab items through standard completion and Ivy exactly once."
+  (igist-test--with-requests
+    (dolist (completion '(completing-read-default ivy-completing-read))
+      (let ((completing-read-function completion)
+            selected)
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (&rest _) (caar igist-normalized-gists)))
+                  ((symbol-function 'ivy-read)
+                   (lambda (_prompt _collection &rest args)
+                     (should (equal (plist-get args :preselect)
+                                    (caar igist-normalized-gists)))
+                     (funcall (plist-get args :action)
+                              (caar igist-normalized-gists))))
+                  ((symbol-function 'igist-tabulated-gist-at-point)
+                   (lambda () (cdar igist-normalized-gists)))
+                  ((symbol-function 'igist-edit-buffer)
+                   (lambda (item &rest _) (push item selected))))
+          (igist-edit-list)
+          (should (equal (cadar requests) "/snippets"))
+          (should (equal (plist-get (nthcdr 3 (car requests)) :username)
+                         "igist-test-user"))
+          (igist-test--respond (car requests) (list (igist-test--gitlab-snippet))))
+        (should (= (length selected) 1))
+        (should (eq (igist-alist-get-symb 'forge (car selected)) 'gitlab))))))
+
+(ert-deftest igist-test-edit-list-empty-response ()
+  "An empty provider list does not open completion or fetch GitHub gists."
+  (igist-test--with-requests
+    (let ((completing-read-function 'ivy-completing-read))
+      (cl-letf (((symbol-function 'igist-completing-read-gists)
+                 (lambda (&rest _) (ert-fail "Unexpected completion"))))
+        (igist-edit-list)
+        (igist-test--respond (car requests) nil))
+      (should (= (length requests) 1)))))
+
+(ert-deftest igist-test-gitlab-compact-file-content ()
+  "Read a compact single-file response without assuming a repository ref."
+  (let* ((raw '((id . 42) (file_name . "one.txt")
+                (raw_url . "https://gitlab.example/-/snippets/42/raw")))
+         (file (cdar (igist-normalize-gist
+                      (igist--gitlab-convert-snippet raw)))))
+    (should (equal (igist--gitlab-content-resource file) "/snippets/42/raw"))))
+
+(ert-deftest igist-test-github-loader-keeps-github-context ()
+  "GitHub comment and fork callbacks refresh GitHub with GitLab selected."
+  (igist-test--with-requests
+    (igist-load-logged-user-gists)
+    (should (equal (cadar requests) "/users/igist-github-test-user/gists"))
+    (should (eq (plist-get (nthcdr 3 (car requests)) :forge) 'github))))
+
+(ert-deftest igist-test-update-callback-refreshes-originating-host ()
+  "An existing item's save completion refreshes its originating list."
+  (igist-test--with-requests
+    (let* ((context '(:forge gitlab :host "gitlab.example/api/v4"))
+           (raw (igist-test--gitlab-snippet "public" "Description"))
+           (list-buffer (igist--list-items 'user "igist-test-user"
+                                           t nil nil 'gitlab context)))
+      (igist-test--respond (car requests) (list raw))
+      (with-temp-buffer
+        (igist-setup-local-vars
+         (cdar (igist-normalize-gist
+                (igist--gitlab-convert-snippet raw "gitlab.example/api/v4")))
+         "one.txt")
+        (insert "updated file")
+        (igist-save-existing-gist (current-buffer))
+        (should (equal (caar requests) "PUT"))
+        (igist-test--respond (car requests) raw))
+      (should (equal (caar requests) "GET"))
+      (should (equal (plist-get (nthcdr 3 (car requests)) :host)
+                     "gitlab.example/api/v4"))
+      (should (buffer-local-value 'igist-list-loading list-buffer)))))
 
 (ert-deftest igist-test-or ()
   "Test the `igist-or'' function with different lambda functions and inputs."

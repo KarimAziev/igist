@@ -167,9 +167,9 @@ Or if you use ~straight.el~:
 
 *** Forge selection
 
-GitHub remains the default forge.  Use =F= in =igist-dispatch=, or customize
+GitHub is the default forge.  Use =F= in =igist-dispatch=, or customize
 =igist-forge=, to select GitLab for new list and create operations.  Existing
-igist buffers retain the provider with which they were opened.
+igist buffers retain their provider and API host for saving and refreshing.
 
 For GitLab, configure the username and API host:
 
@@ -192,8 +192,8 @@ machine gitlab.com/api/v4 login your-gitlab-username^igist password YOUR_GITLAB_
 
 The token must be permitted to read and write snippets.  GitLab snippets can be
 listed, viewed, created, updated, renamed, and deleted through the normal igist
-workflow.  GitHub-specific operations that GitLab snippets do not provide, such
-as starring, forking, comments, and arbitrary-user gist listing, are disabled in
+workflow.  The GitLab provider does not implement starring, forking, comments,
+cloning, or arbitrary-user snippet listing; these operations are disabled in
 the Transient menu.  Table columns are provider-aware as well: unsupported
 columns are omitted from both the table and the add-column completion.  GitLab
 uses its exact =private=, =internal=, or =public= visibility value instead of
@@ -342,9 +342,11 @@ You can change the width, reorder, or remove columns interactively with the tran
 
 *** Minibuffer Completions
 
-- ~M-x igist-edit-list~ - read Gist to edit from the minibuffer.
+- ~M-x igist-edit-list~ - choose an item from the selected provider to edit.
+  Both standard completion and Ivy use the configured account for that provider.
 
-Ivy users can also use ~igist-ivy-read-public-gists~ and ~igist-ivy-read-user-gists~.
+For GitHub, Ivy users can also use ~igist-ivy-read-public-gists~ and
+~igist-ivy-read-user-gists~.
 
 *** Edit gist
 

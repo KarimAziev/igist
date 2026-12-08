@@ -192,6 +192,9 @@
 
 (defvar-local igist-list-hidden-ids nil)
 (defvar-local igist-list-response nil)
+(defvar-local igist--list-scope nil
+  "List scope and user associated with the current list request.
+The value is a cons cell (SCOPE . USER).")
 (defvar-local igist-table-list-format nil)
 (defvar-local igist-render-timer nil)
 (defvar-local igist-sync-timer nil)
@@ -547,6 +550,13 @@ time."
   (if (stringp visibility)
       (capitalize visibility)
     ""))
+
+(defun igist--display-description (item)
+  "Return ITEM's description or title for display."
+  (let ((description (igist-alist-get-symb 'description item)))
+    (if (and (stringp description) (not (string-empty-p description)))
+        description
+      (or (igist-alist-get-symb 'title item) ""))))
 
 (defun igist-render-url (url)
   "Render URL as a browseable button.
@@ -1086,7 +1096,7 @@ The value is an internal plist containing at least `:forge' and
      :user-name-function igist-get-current-user-name
      :column-fields (id description created_at updated_at owner comments
                         public files comments_url html_url forks_url truncated
-                        git_push_url git_pull_url)
+                        git_push_url git_pull_url url commits_url node_id user)
      :file-column-fields (filename language raw_url size type)
      :operations (:create igist--github-create-request
                   :delete-file igist--github-delete-file-request
@@ -1458,12 +1468,14 @@ asynchronous failure call ERRORBACK with the provider error."
     (igist--provider-call :read-content forge object callback errorback)))
 
 (defun igist--provider-create-item (forge files description public
-                                          &optional buffer callback)
+                                          &optional buffer callback context)
   "Create an item on FORGE from FILES.
 
 FILES is a list of alists containing `filename' and `content'.
-  DESCRIPTION and PUBLIC describe the new item.  BUFFER owns request
-  status, and CALLBACK receives the provider-normalized response."
+DESCRIPTION and PUBLIC describe the new item.  BUFFER owns request
+status, and CALLBACK receives the provider-normalized response.
+CONTEXT identifies the destination; it defaults to BUFFER's context
+or FORGE's configured host."
   (igist--require-provider-capability 'create forge)
   (unless (and files
                (seq-every-p
@@ -1472,7 +1484,12 @@ FILES is a list of alists containing `filename' and `content'.
                        (stringp (igist-alist-get-symb 'content file))))
                 files))
     (user-error "Creating an igist item requires named file content"))
-  (igist--provider-call :create forge files description public buffer callback))
+  (igist--provider-call
+   :create forge files description public buffer callback
+   (or context
+       (and (buffer-live-p buffer)
+            (buffer-local-value 'igist--context buffer))
+       (igist--make-context forge))))
 
 (defun igist--provider-update-item (forge object original-filename filename
                                           description content public buffer
@@ -2033,10 +2050,17 @@ non-nil."
              (when (buffer-live-p response-buffer)
                (kill-buffer response-buffer)))))))))
 
-(defun igist-find-by-id-and-file (id filename response)
-  "Return gists with ID and FILENAME in RESPONSE."
+(defun igist-find-by-id-and-file (id filename response &optional context)
+  "Return the item with ID and FILENAME in RESPONSE.
+When CONTEXT is non-nil, require the same forge and host.  Items
+without provider properties are GitHub gists."
   (let ((gist (seq-find (lambda (cell)
-                          (and (equal id (igist-alist-get-symb 'id cell))))
+                          (and (equal id (igist-alist-get-symb 'id cell))
+                               (or (not context)
+                                   (equal context
+                                          (if (assq 'forge cell)
+                                              (igist--current-context cell)
+                                            (igist--make-context 'github))))))
                         response)))
     (igist-normalize-gist-file gist filename)))
 
@@ -2283,7 +2307,7 @@ It has no default value."
               forge gist new-description (current-buffer)
               (lambda (value)
                 (when value
-                  (igist--load-provider-user-items forge))))))
+                  (igist--load-provider-user-items forge context))))))
           (t (if description
                  (igist-message "igist: %s" description)
                (igist-message "igist: No description"))))))
@@ -2573,7 +2597,9 @@ column is the last one or not."
   (pcase-let ((`(,field-name ,column-name ,width ,_sortable ,format-val .
                              ,props)
                spec))
-    (let ((value (cdr (assq field-name data)))
+    (let ((value (if (eq field-name 'description)
+                     (igist--display-description data)
+                   (cdr (assq field-name data))))
           (opoint (point))
           (pad-right (or (plist-get props :pad-right) 1)))
       (let* ((col-desc
@@ -3271,7 +3297,7 @@ the qualified identity."
                      (igist-find-by-id-and-file
                       (cdr (assq 'id igist-current-gist))
                       (cdr (assq 'filename igist-current-gist))
-                      response))))
+                      response (igist--current-context igist-current-gist)))))
           (igist-refresh-buffer-vars gist))))))
 
 (defun igist-sync-gists-lists (response)
@@ -3306,7 +3332,7 @@ synchronize the gists."
          (id (igist-alist-get-symb 'id gist))
          (context (igist--current-context gist))
          (forge (plist-get context :forge))
-         (list-buffer (igist--provider-user-buffer forge)))
+         (list-buffer (igist--provider-user-buffer forge context)))
     (when-let* ((buff (igist-get-gist-buffer id filename context)))
       (when (buffer-live-p buff)
         (with-current-buffer buff
@@ -3315,7 +3341,7 @@ synchronize the gists."
     (igist--provider-delete-file
      forge gist filename list-buffer
      (lambda (_value)
-       (igist--load-provider-user-items forge)))))
+       (igist--load-provider-user-items forge context)))))
 
 (defun igist-delete-gists-buffers-by-id (id &optional context)
   "Delete all gist buffers with ID in optional provider CONTEXT."
@@ -3337,7 +3363,7 @@ synchronize the gists."
               (host . ,(plist-get context :host))
               (id . ,item))))
          (id (igist-alist-get-symb 'id object))
-         (list-buffer (igist--provider-user-buffer forge)))
+         (list-buffer (igist--provider-user-buffer forge context)))
     (igist--provider-delete-item
      forge object list-buffer
      (lambda ()
@@ -3443,17 +3469,10 @@ Argument CONTENT is the string content stored for FILENAME."
                                             description content public)
   "Build a GitLab update payload for creating, updating, or moving a file.
 
-Argument OBJECT is an alist for the existing gist; no default.
-
-Argument ORIGINAL-FILENAME is old FILENAME string or nil; no default.
-
-Argument FILENAME is the target file path string; no default.
-
-Argument DESCRIPTION is a string or nil for description; no default.
-
-Argument CONTENT is the file content string; no default.
-
-Argument PUBLIC is a boolean selecting public visibility; no default."
+OBJECT contains the stored item metadata.  ORIGINAL-FILENAME identifies
+an existing file, or is nil for a new file.  FILENAME and CONTENT are
+the desired file path and text.  DESCRIPTION and PUBLIC describe the
+desired metadata; unchanged description and visibility are omitted."
   (let* ((existing-p (and original-filename
                           (igist--object-has-file-p object original-filename)))
          (renamed-p (and existing-p
@@ -3474,8 +3493,11 @@ Argument PUBLIC is a boolean selecting public visibility; no default."
             (if (equal (igist-alist-get-symb 'visibility object) "internal")
                 "internal"
               "private"))))
-    `((description . ,(or description ""))
-      (visibility . ,visibility)
+    `(,@(unless (equal (or description "")
+                        (or (igist-alist-get-symb 'description object) ""))
+          `((description . ,(or description ""))))
+      ,@(unless (equal visibility (igist-alist-get-symb 'visibility object))
+          `((visibility . ,visibility)))
       (files . [,file-action]))))
 
 (defun igist--github-delete-file-payload (filename)
@@ -3593,8 +3615,8 @@ If CALLBACK is non-nil, call it without arguments."
                  (funcall callback))))
          (igist-message "igist: Couldn't save %s."
                         (igist--provider-get :item-singular forge)))
-       (when (igist--provider-user-buffer forge)
-         (igist--load-provider-user-items forge))))))
+       (when (igist--provider-user-buffer forge context)
+         (igist--load-provider-user-items forge context))))))
 
 (defun igist-files-to-gist-alist (files)
   "Convert a list of FILES into an association list for creating GitHub gists.
@@ -3622,21 +3644,23 @@ list of alists, where each alist represents a file and its content."
         (buffer-string))))
    files))
 
-(defun igist--provider-user-buffer (&optional forge)
-  "Return the existing list buffer for FORGE's configured user."
+(defun igist--provider-user-buffer (&optional forge context)
+  "Return the list buffer for FORGE's configured user in CONTEXT.
+CONTEXT defaults to FORGE's configured host."
   (let* ((forge (or forge igist-forge))
          (user (igist--provider-user-name forge)))
     (when user
       (get-buffer
        (igist--contextual-buffer-name
         (igist-get-user-buffer-name user)
-        (igist--make-context forge))))))
+        (or context (igist--make-context forge)))))))
 
-(defun igist--load-provider-user-items (&optional forge)
-  "Load the configured FORGE user's items in the background."
+(defun igist--load-provider-user-items (&optional forge context)
+  "Load FORGE's configured user's items in CONTEXT in the background.
+CONTEXT defaults to FORGE's configured host."
   (let* ((forge (or forge igist-forge))
          (user (igist--ensure-provider-user-name forge)))
-    (igist--list-items 'user user t nil nil forge)))
+    (igist--list-items 'user user t nil nil forge context)))
 
 (defun igist-post-files-request (files &optional description public)
   "Post FILES to a gist with optional DESCRIPTION and PUBLIC visibility.
@@ -3647,8 +3671,9 @@ the gist.
 Argument PUBLIC is an optional boolean parameter that determines whether the
 gist is PUBLIC or not."
   (let* ((forge igist-forge)
+         (context (igist--make-context forge))
          (create-files (igist--files-to-create-files files))
-         (buffer (igist--provider-user-buffer forge)))
+         (buffer (igist--provider-user-buffer forge context)))
     (igist--provider-create-item
      forge create-files description public buffer
      (lambda (value)
@@ -3660,9 +3685,10 @@ gist is PUBLIC or not."
          (when (buffer-live-p buffer)
            (with-current-buffer buffer
              (if igist-list-loading
-                 (igist--load-provider-user-items forge)
+                 (igist--load-provider-user-items forge context)
                (setq igist-list-response (push value igist-list-response))
-               (igist-list-render)))))))))
+               (igist-list-render))))))
+     context)))
 
 ;;;###autoload
 (defun igist-post-files (files &optional public)
@@ -3742,7 +3768,8 @@ The Gist will be created without editing."
                (igist-message "Copied %s" url)))
            (when callback
              (funcall callback)))
-         (igist--load-provider-user-items forge))))))
+         (igist--load-provider-user-items forge context)))
+     context)))
 
 (defun igist-update-gist-header-line ()
   "Set up the header line for an igist edit buffer with status indicators.
@@ -4165,10 +4192,10 @@ If not provided, the default value is \"Language: \"."
        (cdr (assq 'files gist)))))
 
 (defun igist--description-match-p-pred (gist)
-  "Check whether GIST has file that match `igist-description-filter'."
+  "Match GIST's displayed description against `igist-description-filter'."
   (or (not igist-description-filter)
-      (when-let* ((descr (cdr (assq 'description gist))))
-        (string-match-p igist-description-filter descr))))
+      (string-match-p igist-description-filter
+                      (igist--display-description gist))))
 
 
 
@@ -4408,10 +4435,8 @@ MAX is length of most longest key."
   (let* ((cell (cdr (assoc gist-key igist-normalized-gists)))
          (extra (format "(%s/%s)" (1+ (igist-alist-get-symb 'idx cell))
                         (igist-alist-get-symb 'total cell)))
-         (description (truncate-string-to-width (igist-alist-get-symb
-                                                 'description
-                                                 cell)
-                                                50))
+         (description (truncate-string-to-width
+                       (igist--display-description cell) 50))
          (len (- (1+ max)
                  (length gist-key)))
          (annotation (string-join (list
@@ -4876,6 +4901,17 @@ the function FN."
                   :callback callback-fn
                   :payload `((body . ,content))))))
 
+(defun igist--new-file-object (item filename)
+  "Return metadata for a new FILENAME belonging to normalized ITEM."
+  (let ((context (igist--current-context item)))
+    (append `((forge . ,(plist-get context :forge))
+              (host . ,(plist-get context :host))
+              (filename . ,filename))
+            (igist-pick-from-alist
+             '(owner id files title description public visibility
+                     created_at updated_at html_url git_pull_url git_push_url)
+             item))))
+
 (defun igist-list-add-file ()
   "Add a new file name to current gist at the point."
   (interactive)
@@ -4888,14 +4924,7 @@ the function FN."
                (when (igist-alist-get-symb 'id gist)
                  (igist-read-filename-new gist))))
     (let ((buff (igist-setup-async-edit-buffer
-                 (append `((filename . ,filename))
-                         (igist-pick-from-alist
-                         '(owner
-                            forge host id files
-                            created_at created-at
-                            description public visibility
-                            html_url git_pull_url git_push_url)
-                          gist)))))
+                 (igist--new-file-object gist filename))))
       (switch-to-buffer-other-window buff))))
 
 (defun igist-kill-all-gists-buffers ()
@@ -4932,13 +4961,16 @@ the function FN."
   (interactive)
   (let* ((context (igist--current-context))
          (forge (plist-get context :forge)))
-    (if (string= (igist--contextual-buffer-name
-                  igist-explore-buffer-name context)
-                 (buffer-name (current-buffer)))
-        (igist--list-items 'public nil nil nil nil forge)
-      (when-let* ((owner (igist-get-owner
-                          (car igist-list-response))))
-        (igist--list-items 'user owner nil nil nil forge))))
+    (if igist--list-scope
+        (igist--list-items (car igist--list-scope) (cdr igist--list-scope)
+                           nil nil nil forge context)
+      (if (string= (igist--contextual-buffer-name
+                    igist-explore-buffer-name context)
+                   (buffer-name (current-buffer)))
+          (igist--list-items 'public nil nil nil nil forge context)
+        (when-let* ((owner (igist-get-owner
+                            (car igist-list-response))))
+          (igist--list-items 'user owner nil nil nil forge context)))))
   (igist-transient-setup-current-command))
 
 (defun igist-schedule-render (&optional delay)
@@ -5053,7 +5085,7 @@ the CALLBACK function."
 
 
 (defun igist-list-load-gists (user &optional background callback callback-args)
-  "List the GitHub USER's gists asynchronously.
+  "List USER's items from the current provider asynchronously.
 
 Next, execute the function CALLBACK with the arguments CALLBACK-ARGS.
 
@@ -5061,16 +5093,14 @@ If optional argument BACKGROUND is non-nil, the buffer will not be shown.
 
 Loading of subsequent pages may be halted by the command
 `igist-list-cancel-load'."
-  (igist--list-items 'user user background callback callback-args
-                     (igist--current-forge)))
+  (let ((context (igist--current-context)))
+    (igist--list-items 'user user background callback callback-args
+                       (plist-get context :forge) context)))
 
 (defun igist-load-logged-user-gists (&optional cb &rest args)
-  "Load gists asynchronously with callback CB and ARGS."
-  (while (not (igist-get-current-user-name))
-    (setq igist-current-user-name (read-string "User: ")))
-  (igist-list-load-gists igist-current-user-name
-                         t
-                         cb args))
+  "Load the authenticated GitHub user's gists, then call CB with ARGS."
+  (igist--list-items 'user (igist--ensure-provider-user-name 'github)
+                     t cb args 'github))
 
 
 
@@ -5232,7 +5262,8 @@ handler is always invoked when an error occurs."
       (apply #'ghub-request args))))
 
 
-(defun igist--github-create-request (files description public buffer callback)
+(defun igist--github-create-request (files description public buffer callback
+                                         &optional _context)
   "Create a GitHub gist from FILES, DESCRIPTION and PUBLIC.
 
 BUFFER owns request status.  CALLBACK receives the created gist."
@@ -5250,11 +5281,13 @@ BUFFER owns request status.  CALLBACK receives the created gist."
      (lambda (value &rest _)
        (funcall callback value)))))
 
-(defun igist--gitlab-create-request (files description public buffer callback)
+(defun igist--gitlab-create-request (files description public buffer callback
+                                         &optional context)
   "Create a GitLab snippet from FILES, DESCRIPTION and PUBLIC.
 
-BUFFER owns request status.  CALLBACK receives the converted snippet."
-  (let ((host (igist--provider-host 'gitlab)))
+BUFFER owns request status.  CALLBACK receives the converted snippet.
+CONTEXT identifies the destination host."
+  (let ((host (plist-get (or context (igist--make-context 'gitlab)) :host)))
     (igist-request
      "POST" "/snippets" nil
      :payload (igist--gitlab-create-payload files description public)
@@ -5535,6 +5568,17 @@ CALLBACK and CALLBACK-ARGS are forwarded after the list has loaded."
                 "-" t)
                " ")))
 
+(defun igist--gitlab-file-ref (url filename)
+  "Return the GitLab ref in raw URL for FILENAME, or nil."
+  (when (stringp url)
+    (let* ((path (car (url-path-and-query (url-generic-parse-url url))))
+           (path (decode-coding-string (url-unhex-string path) 'utf-8)))
+      (save-match-data
+        (when (string-match (concat "/snippets/[0-9]+/raw/\\(.+\\)/"
+                                    (regexp-quote filename) "\\'")
+                            path)
+          (match-string 1 path))))))
+
 (defun igist--gitlab-snippet-files (snippet)
   "Convert GitLab SNIPPET files to GitHub-shaped file cells."
   (let ((snippet-files (igist-alist-get-symb 'files snippet)))
@@ -5543,15 +5587,20 @@ CALLBACK and CALLBACK-ARGS are forwarded after the list has loaded."
           `((,(intern filename)
              (filename . ,filename)
              (language . ,(igist--language-from-filename filename))
+             (ref . ,(igist--gitlab-file-ref
+                      (igist-alist-get-symb 'raw_url snippet) filename))
+             (single_file . t)
              (raw_url . ,(igist-alist-get-symb 'raw_url snippet)))))
       (mapcar
        (lambda (file)
-         (let ((filename (igist--gitlab-file-name snippet file)))
+         (let* ((filename (igist--gitlab-file-name snippet file))
+                (url (or (igist-alist-get-symb 'raw_url file)
+                         (igist-alist-get-symb 'raw_url snippet))))
            `(,(intern filename)
              (filename . ,filename)
              (language . ,(igist--language-from-filename filename))
-             (raw_url . ,(or (igist-alist-get-symb 'raw_url file)
-                              (igist-alist-get-symb 'raw_url snippet))))))
+             (ref . ,(igist--gitlab-file-ref url filename))
+             (raw_url . ,url))))
        snippet-files))))
 
 (defun igist--gitlab-snippet-owner (author)
@@ -5573,9 +5622,7 @@ Optional HOST records the originating GitLab instance."
       (host . ,(or host (igist--provider-host 'gitlab)))
       (id . ,id)
       (title . ,(igist-alist-get-symb 'title snippet))
-      (description . ,(or (igist-alist-get-symb 'description snippet)
-                           (igist-alist-get-symb 'title snippet)
-                           ""))
+      (description . ,(or (igist-alist-get-symb 'description snippet) ""))
       (public . ,(equal visibility "public"))
       (visibility . ,visibility)
       (created_at . ,(igist-alist-get-symb 'created_at snippet))
@@ -5587,16 +5634,20 @@ Optional HOST records the originating GitLab instance."
       (files . ,(igist--gitlab-snippet-files snippet)))))
 
 (defun igist--gitlab-content-resource (object)
-  "Return the GitLab raw-file resource for normalized OBJECT."
+  "Return the GitLab raw-file resource for normalized OBJECT.
+Use the stored ref, or repository HEAD when it is unavailable.
+Compact single-file entries without a ref use the snippet raw endpoint."
   (let ((id (igist-alist-get-symb 'id object))
         (filename (igist-alist-get-symb 'filename object))
-        (ref (or (igist-alist-get-symb 'ref object) "main")))
+        (ref (igist-alist-get-symb 'ref object)))
     (unless (and id filename)
       (user-error "GitLab snippet content requires an id and filename"))
-    (format "/snippets/%s/files/%s/%s/raw"
-            id
-            (url-hexify-string ref)
-            (url-hexify-string filename))))
+    (if (and (not ref) (igist-alist-get-symb 'single_file object))
+        (format "/snippets/%s/raw" id)
+      (format "/snippets/%s/files/%s/%s/raw"
+              id
+              (url-hexify-string (or ref "HEAD"))
+              (url-hexify-string filename)))))
 
 (defun igist--gitlab-read-content (object &optional callback errorback)
   "Read normalized GitLab snippet file OBJECT.
@@ -5630,7 +5681,8 @@ content string.  Call ERRORBACK on failure when it is non-nil."
 
 BUFFER owns the request state.  PER-PAGE is the requested page size.
 CALLBACK and CALLBACK-ARGS are forwarded after the list has loaded."
-  (let* ((host (igist--provider-host 'gitlab))
+  (let* ((host (or (plist-get (buffer-local-value 'igist--context buffer) :host)
+                   (igist--provider-host 'gitlab)))
          (username (igist-get-current-gitlab-user-name))
          (resource (igist--gitlab-list-resource scope user)))
     (igist--request
@@ -5666,15 +5718,16 @@ CALLBACK and CALLBACK-ARGS are forwarded after the list has loaded."
             (igist-spinner-stop))))))))
 
 (defun igist--list-items (scope user &optional background callback callback-args
-                                forge)
+                                forge context)
   "Fetch and possibly display provider items in SCOPE for USER.
 
 SCOPE is a provider-independent list scope such as `user', `public' or
 `starred'.  Optional FORGE defaults to the selected `igist-forge'.  BACKGROUND,
 CALLBACK and CALLBACK-ARGS have the same meaning as in
-`igist-list-request'."
+`igist-list-request'.  CONTEXT identifies the destination and defaults
+to FORGE's configured host."
   (let* ((forge (or forge igist-forge))
-         (context (igist--make-context forge))
+         (context (or context (igist--make-context forge)))
          (provider-user (igist--provider-user-name forge)))
     (pcase-let ((`(,buffer . ,mode)
                  (if user
@@ -5694,6 +5747,7 @@ CALLBACK and CALLBACK-ARGS have the same meaning as in
         (unless (derived-mode-p 'igist-list-mode)
           (funcall mode)
           (igist-tabulated-list-init-header))
+        (setq igist--list-scope (cons scope user))
         (if igist-list-loading
             (progn
               (setq igist-list-loading nil)
@@ -5701,7 +5755,7 @@ CALLBACK and CALLBACK-ARGS have the same meaning as in
               (setq igist-list-cancelled
                     (lambda ()
                       (igist--list-items scope user background callback
-                                         callback-args forge))))
+                                         callback-args forge context))))
           (setq igist-list-loading t)
           (setq igist-list-page 1)
           (igist-spinner-show)
@@ -5843,26 +5897,15 @@ Argument GIST is the gist that the user wants to delete."
               (not (igist-alist-get-symb 'id igist-current-gist)))
          (let ((gist (igist-completing-read-gists
                       "Add file to gist: ")))
-           (let ((id (igist-alist-get-symb 'id gist))
-                 (description (or (igist-alist-get-symb 'description gist) ""))
-                 (files (igist-alist-get-symb 'files gist)))
-             (setq igist-current-description description)
-             (setq igist-current-gist
-                   `((id . ,id)
-                     (description . ,(or
-                                      description
-                                      ""))
-                     (files . ,files)
-                     (owner . ,(igist-alist-get-symb 'owner gist))
-                     (idx . ,(1+ (length files)))
-                     (total . ,(1+ (length files))))))))
+           (igist-refresh-buffer-vars
+            (igist--new-file-object gist igist-current-filename))))
         ((eq major-mode 'igist-list-mode)
          (igist-list-add-file))
         (t
          (let* ((gist (or igist-current-gist
                           (igist-completing-read-gists "Add file to gist: ")))
-                (data (igist-pick-from-alist
-                       '(owner id files description) gist)))
+                (data (igist--new-file-object
+                       gist (igist-read-filename-new gist))))
            (pop-to-buffer
             (igist-setup-async-edit-buffer data))))))
 
@@ -6118,6 +6161,8 @@ If ACTION is non nil, call it with gist."
   (interactive)
   (unless prompt (setq prompt "Gist: "))
   (cond ((and (not igist-list-response)
+              (not igist--list-scope)
+              (eq (igist--current-forge) 'github)
               (eq completing-read-function 'ivy-completing-read))
          (if action
              (funcall action (igist-ivy-read-user-logged-gists prompt))
@@ -6155,17 +6200,15 @@ If ACTION is non nil, call it with gist."
            (cond ((and (eq completing-read-function
                            'ivy-completing-read)
                        (fboundp 'ivy-read))
-                  (let ((key (ivy-read (or prompt "Gists: ") collection-fn
-                                       :initial-input (or initial-input "")
-                                       :preselect
-                                       (funcall
-                                        (igist-compose
-                                         (igist-and identity
-                                                    igist-make-gist-key)
-                                         igist-tabulated-gist-at-point))
-                                       :caller 'igist-completing-read-gists
-                                       :action enhanced-action)))
-                    (funcall enhanced-action key)))
+                  (ivy-read (or prompt "Gists: ") collection-fn
+                            :initial-input (or initial-input "")
+                            :preselect
+                            (funcall
+                             (igist-compose
+                              (igist-and identity igist--make-object-key)
+                              igist-tabulated-gist-at-point))
+                            :caller 'igist-completing-read-gists
+                            :action enhanced-action))
                  (t
                   (let ((key
                          (completing-read
@@ -6177,16 +6220,20 @@ If ACTION is non nil, call it with gist."
 
 ;;;###autoload
 (defun igist-edit-list ()
-  "Read the user's gists in the minibuffer and open them in the edit buffer."
+  "Read the selected provider's items in the minibuffer and open one."
   (interactive)
-  (while (not (igist-get-current-user-name))
-    (setq igist-current-user-name (igist-change-user)))
-  (cond ((eq completing-read-function 'ivy-completing-read)
-         (igist-completing-read-gists "Edit gist: "
-                                      #'igist-edit-gist))
-        (t (igist-load-logged-user-gists #'igist-completing-read-gists
-                                         "Edit gist\s"
-                                         #'igist-edit-gist))))
+  (let* ((forge igist-forge)
+         (context (igist--make-context forge))
+         (prompt (format "Edit %s: " (igist--provider-get :item-singular forge))))
+    (igist--list-items 'user (igist--ensure-provider-user-name forge)
+                       t (lambda ()
+                           (if igist-list-response
+                               (igist-completing-read-gists
+                                prompt #'igist-edit-buffer)
+                             (igist-message "No %s found"
+                                            (igist--provider-get
+                                             :item-plural forge))))
+                       nil forge context)))
 
 (defun igist-parent-dir (filename)
   "Return the directory name of the parent directory of FILENAME.
